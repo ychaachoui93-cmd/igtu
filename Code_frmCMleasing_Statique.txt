@@ -1,0 +1,1510 @@
+Option Explicit
+
+Private mSelectedID As Long
+Private mChronoID As Long
+Private mChronoStart As Date
+Private mLoading As Boolean
+Private mAllowClose As Boolean
+Private mInitStep As String
+Private mInitFailed As Boolean
+Private mInitDiagnostic As String
+Private WithEvents mCboNombreDossiers As MSForms.ComboBox
+Private mMajNombreDossiers As Boolean
+
+Private Const SH_TEMP As String = "DATA_Temp"
+Private Const SH_HIST As String = "Historique"
+Private Const SH_CFG As String = "Configuration"
+Private Const CONFIG_PROFILE_VERSION As String = "CMLEASING_CFG_20261202_V1"
+Private Const MULTI_DOSSIERS_TYPOLOGIE As String = "DUPLICATA FACTURE"
+
+Private Sub UserForm_Initialize()
+    Dim initErr As Long, initDesc As String
+    On Error GoTo InitEchec
+    Me.Zoom = 90
+    mInitStep = "mise a jour du schema du nombre de dossiers"
+    AssurerSchemaNombreDossiers
+    mInitStep = "creation du menu nombre de dossiers"
+    ConfigurerChampNombreDossiers
+    mInitStep = "chargement du logo"
+    ChargerLogo
+    mInitStep = "identifiant et horodatage"
+    Me.Controls("txtPersoID").Value = Environ$("USERNAME")
+    Me.Controls("txtDateHeure").Value = Format$(Now, "dd/mm/yyyy hh:nn:ss")
+    ThisWorkbook.Worksheets("Dashboard").Range("B2").Value = Environ$("USERNAME")
+    mLoading = True
+    mInitStep = "chargement des activites"
+    ChargerTaches
+    mLoading = False
+    MajChampNombreDossiers
+    mInitStep = "verification des chronometres interrompus"
+    MarquerChronosInterrompus
+    mInitStep = "mise a jour du recapitulatif"
+    TaskChanged
+    mLoading = True
+    mInitStep = "restauration des realisations dans DATA_Temp"
+    RestaurerHistoriqueDuJourDansTemp
+    mInitStep = "rechargement du tableau depuis DATA_Temp"
+    ChargerRecap
+    mLoading = False
+    mInitStep = "initialisation terminee"
+    Exit Sub
+InitEchec:
+    initErr = Err.Number
+    initDesc = Err.Description
+    mInitFailed = True
+    mLoading = False
+    mInitDiagnostic = "Etape : " & mInitStep & vbCrLf & _
+                      "Erreur " & initErr & " : " & initDesc
+End Sub
+
+Private Function LireDateCellule(ByVal valeur As Variant, ByRef resultat As Date) As Boolean
+    Dim serie As Double
+    On Error GoTo DateInvalide
+    If IsError(valeur) Or IsEmpty(valeur) Then Exit Function
+    If IsNumeric(valeur) Then
+        serie = CDbl(valeur)
+        If serie < 0 Or serie >= 2958466# Then Exit Function
+        resultat = CDate(serie)
+        LireDateCellule = True
+        Exit Function
+    End If
+    If IsDate(valeur) Then
+        resultat = CDate(valeur)
+        LireDateCellule = True
+    End If
+    Exit Function
+DateInvalide:
+    LireDateCellule = False
+End Function
+
+Private Sub RestaurerHistoriqueDuJourDansTemp()
+    ' Historique sert uniquement a recuperer les lignes du jour manquantes.
+    ' Le tableau quotidien est ensuite charge exclusivement depuis DATA_Temp.
+    Dim wt As Worksheet, wh As Worksheet, lastTemp As Long, lastHist As Long
+    Dim tempData As Variant, histData As Variant, lignes As Object
+    Dim r As Long, dest As Long, id As Long, nb As Long, debut As Date, cle As String
+    Dim etat As String, dmt As Variant, fin As Variant
+
+    Set wt = ThisWorkbook.Worksheets(SH_TEMP): Set wh = ThisWorkbook.Worksheets(SH_HIST)
+    Set lignes = CreateObject("Scripting.Dictionary"): lignes.CompareMode = vbTextCompare
+    lastTemp = wt.Cells(wt.Rows.Count, 1).End(xlUp).Row
+    If lastTemp >= 2 Then
+        tempData = wt.Range("A2:K" & lastTemp).Value2
+        For r = 1 To UBound(tempData, 1)
+            If Len(CStr(tempData(r, 1))) > 0 Then
+                If LireDateCellule(tempData(r, 4), debut) Then
+                    nb = Val(tempData(r, 11)): If nb < 1 Then nb = 1
+                    cle = CleLigneRecap(CStr(tempData(r, 2)), CStr(tempData(r, 3)), debut, _
+                                       CStr(tempData(r, 5)), CStr(tempData(r, 6)), CStr(tempData(r, 7)), nb)
+                    If Not lignes.Exists(cle) Then lignes.Add cle, r + 1
+                End If
+            End If
+        Next r
+    End If
+
+    lastHist = wh.Cells(wh.Rows.Count, 1).End(xlUp).Row
+    If lastHist < 2 Then Exit Sub
+    histData = wh.Range("A2:I" & lastHist).Value2
+    For r = 1 To UBound(histData, 1)
+        If Len(CStr(histData(r, 1))) > 0 Then
+            If LireDateCellule(histData(r, 3), debut) Then
+                If Int(CDbl(debut)) = Int(CDbl(Date)) Then
+                    nb = Val(histData(r, 9)): If nb < 1 Then nb = 1
+                    cle = CleLigneRecap(CStr(histData(r, 1)), CStr(histData(r, 2)), debut, _
+                                       CStr(histData(r, 4)), CStr(histData(r, 5)), CStr(histData(r, 6)), nb)
+                    fin = histData(r, 7): dmt = histData(r, 8)
+                    If lignes.Exists(cle) Then
+                        dest = CLng(lignes(cle))
+                        etat = CStr(wt.Cells(dest, 8).Value)
+                        If etat <> EtatSupprimee() Then
+                            wt.Cells(dest, 8).Value = EtatEnregistree()
+                            If Len(CStr(wt.Cells(dest, 9).Value)) = 0 And Len(CStr(fin)) > 0 Then wt.Cells(dest, 9).Value = fin
+                            If Len(CStr(wt.Cells(dest, 10).Value)) = 0 And Len(CStr(dmt)) > 0 Then wt.Cells(dest, 10).Value = dmt
+                            If Val(wt.Cells(dest, 11).Value) < 1 Then wt.Cells(dest, 11).Value = nb
+                        End If
+                    Else
+                        id = ProchainID(wt): dest = ProchaineLigne(wt, 1)
+                        wt.Cells(dest, 1).Resize(1, 11).Value = Array(id, CStr(histData(r, 1)), CStr(histData(r, 2)), _
+                            debut, CStr(histData(r, 4)), CStr(histData(r, 5)), CStr(histData(r, 6)), _
+                            EtatEnregistree(), fin, dmt, nb)
+                        wt.Cells(dest, 4).NumberFormat = "dd/mm/yyyy hh:mm:ss"
+                        wt.Cells(dest, 9).NumberFormat = "dd/mm/yyyy hh:mm:ss"
+                        wt.Cells(dest, 10).NumberFormat = "[h]:mm:ss": wt.Cells(dest, 11).NumberFormat = "0"
+                        lignes.Add cle, dest
+                    End If
+                End If
+            End If
+        End If
+    Next r
+End Sub
+
+Public Property Get InitialisationOK() As Boolean
+    InitialisationOK = Not mInitFailed
+End Property
+
+Public Property Get DiagnosticInitialisation() As String
+    DiagnosticInitialisation = mInitDiagnostic
+End Property
+
+Public Property Get TraitementActif() As Boolean
+    TraitementActif = (mChronoID > 0)
+End Property
+
+Public Sub AutoriserFermetureInstallation()
+    mAllowClose = True
+End Sub
+
+Private Sub AssurerSchemaNombreDossiers()
+    Dim cfg As Worksheet, wt As Worksheet, wh As Worksheet
+    Dim r As Long, last As Long, nombres(1 To 100, 1 To 1) As Variant
+    Set cfg = ThisWorkbook.Worksheets(SH_CFG)
+    Set wt = ThisWorkbook.Worksheets(SH_TEMP)
+    Set wh = ThisWorkbook.Worksheets(SH_HIST)
+
+    AssurerConfigurationFournie cfg
+    If CStr(cfg.Range("A17").Value) <> "Nombre de dossiers" Then cfg.Range("A17").Value = "Nombre de dossiers"
+    If CStr(cfg.Range("B17").Value) <> "Pour DUPLICATA FACTURE, sélectionner le nombre de dossiers (1 à 100); toutes les autres typologies valent 1." Then
+        cfg.Range("B17").Value = "Pour DUPLICATA FACTURE, sélectionner le nombre de dossiers (1 à 100); toutes les autres typologies valent 1."
+    End If
+    If CStr(cfg.Range("B11").Value) <> "PersoID; N° de dossier; nombre de dossiers; date/heure de début; Tache; Typologie; commentaire; date/heure de fin; DMT (hh:mm:ss). Séparateur : point-virgule." Then
+        cfg.Range("B11").Value = "PersoID; N° de dossier; nombre de dossiers; date/heure de début; Tache; Typologie; commentaire; date/heure de fin; DMT (hh:mm:ss). Séparateur : point-virgule."
+    End If
+    If CStr(cfg.Range("K1").Value) <> "Nombre de dossiers" Then cfg.Range("K1").Value = "Nombre de dossiers"
+    For r = 1 To 100: nombres(r, 1) = r: Next r
+    cfg.Range("K2:K101").Value = nombres
+
+    If CStr(wt.Range("K1").Value) <> "Nombre de dossiers" Then wt.Range("K1").Value = "Nombre de dossiers"
+    last = wt.Cells(wt.Rows.Count, 1).End(xlUp).Row
+    RemplirQuantitesManquantes wt, 11, last
+
+    If CStr(wh.Range("I1").Value) <> "Nombre de dossiers" Then wh.Range("I1").Value = "Nombre de dossiers"
+    last = wh.Cells(wh.Rows.Count, 1).End(xlUp).Row
+    RemplirQuantitesManquantes wh, 9, last
+    AssurerFormulesDashboardNombreDossiers
+End Sub
+
+Private Sub AssurerConfigurationFournie(ByVal cfg As Worksheet)
+    Dim typSav As Variant, typEquipement As Variant, i As Long
+    If StrComp(CStr(cfg.Range("L1").Value), CONFIG_PROFILE_VERSION, vbTextCompare) = 0 Then Exit Sub
+
+    typSav = Array("AUTORISATION SORTIE DE TERRITOIRE", "CESSION CP RESTITUTION", _
+        "CESSION PARTENAIRE RESTITUTION", "CESSION RESTITUTION", "CESSION SRCA", _
+        "COPIE CONTRAT", "COPIE ECHEANCIER", "COPIE LTSC", "DEBLOCAGE CI", _
+        "DEMANDE FISCALE", "DUPLICATA CI", "DUPLICATA FACTURE", "FICHIER FACTURATION", _
+        "GESTION IMMAT", "IRA RESTITUTION", "IRA SRCA", "MODIFICATION ADRESSE", _
+        "MODIFICATION DATE PRELEVEMENT", "PRIME CEE", "RA RESTITUTION", "RA SRCA", _
+        "RAPPEL CONSTRUCTEUR", "TAF AUTO")
+    typEquipement = Array("COURRIERS PREFECTURE", "DECOMPTE", "DUPLICATA", "TAF Equipements")
+
+    cfg.Range("H1:J1").ClearContents
+    cfg.Range("H2:H3").ClearContents: cfg.Range("I2:I24").ClearContents: cfg.Range("J2:J7").ClearContents
+    cfg.Range("H1").Value = "Produit": cfg.Range("I1").Value = "Activité1": cfg.Range("J1").Value = "Activité2"
+    cfg.Range("H2").Value = "SAV": cfg.Range("H3").Value = "EQUIPEMENT"
+    For i = LBound(typSav) To UBound(typSav): cfg.Cells(i + 2, 9).Value = typSav(i): Next i
+    For i = LBound(typEquipement) To UBound(typEquipement): cfg.Cells(i + 2, 10).Value = typEquipement(i): Next i
+    cfg.Range("K1").Value = "Nombre de dossiers"
+    cfg.Range("K1").Style = cfg.Range("J1").Style
+    cfg.Range("K2:K101").Style = cfg.Range("J2").Style
+    cfg.Columns("K").ColumnWidth = 20
+
+    cfg.Range("A7").Value = "Règle de liaison"
+    cfg.Range("B7").Value = "SAV utilise Activité1. EQUIPEMENT utilise Activité2."
+    cfg.Range("A9").Value = "Valeur par défaut"
+    cfg.Range("B9").Value = "C:\Users\E16_G\Desktop\test sourc"
+    cfg.Range("A11").Value = "Colonnes CSV"
+    cfg.Range("B11").Value = "PersoID; N° de dossier; nombre de dossiers; date/heure de début; Tache; Typologie; commentaire; date/heure de fin; DMT (hh:mm:ss). Séparateur : point-virgule."
+    cfg.Range("A13").Value = "Listes"
+    cfg.Range("B13").Value = "Modifier les activités en H2:H3, les 23 typologies de SAV en I2:I24 et les typologies de EQUIPEMENT en J2:J7."
+    cfg.Range("A17").Value = "Nombre de dossiers"
+    cfg.Range("B17").Value = "Pour DUPLICATA FACTURE, sélectionner le nombre de dossiers (1 à 100); toutes les autres typologies valent 1."
+    cfg.Range("L1").Value = CONFIG_PROFILE_VERSION
+    cfg.Columns("L").Hidden = True
+End Sub
+
+Private Sub RemplirQuantitesManquantes(ByVal ws As Worksheet, ByVal col As Long, ByVal lastRow As Long)
+    Dim donnees As Variant, i As Long, modifie As Boolean
+    If lastRow < 2 Then Exit Sub
+    If Application.CountBlank(ws.Range(ws.Cells(2, col), ws.Cells(lastRow, col))) = 0 Then Exit Sub
+    If lastRow = 2 Then
+        If Len(Trim$(CStr(ws.Cells(2, col).Value))) = 0 Then ws.Cells(2, col).Value = 1
+        Exit Sub
+    End If
+    donnees = ws.Range(ws.Cells(2, col), ws.Cells(lastRow, col)).Value2
+    For i = 1 To UBound(donnees, 1)
+        If Len(Trim$(CStr(donnees(i, 1)))) = 0 Then donnees(i, 1) = 1
+    Next i
+    If modifie Then ws.Range(ws.Cells(2, col), ws.Cells(lastRow, col)).Value2 = donnees
+End Sub
+
+Private Sub AssurerFormulesDashboardNombreDossiers()
+    Dim ws As Worksheet, q As String
+    q = Chr$(34)
+    Set ws = ThisWorkbook.Worksheets("Dashboard")
+    ws.Range("A4").Value = "TOTAL DES DOSSIERS"
+    ws.Range("J7").Value = "PAR PRODUIT"
+    ws.Range("J8").Value = "Produit"
+    ws.Range("M8").Value = "Produit"
+    ws.Range("K8").Value = "Nombre de dossiers"
+    ws.Range("O8").Value = "Nombre de dossiers"
+    If InStr(1, CStr(ws.Range("B4").Formula), "Historique!$I$2:$I$5001", vbTextCompare) = 0 Then ws.Range("B4").Formula = "=IF(OR($E$2=" & q & q & ",$H$2=" & q & q & ",$H$2<$E$2),0,SUMIFS(Historique!$I$2:$I$5001,Historique!$A$2:$A$5001,$B$2,Historique!$C$2:$C$5001," & q & ">=" & q & "&$E$2,Historique!$C$2:$C$5001," & q & "<" & q & "&$H$2+1))"
+    If InStr(1, CStr(ws.Range("K9").Formula), "Historique!$I$2:$I$5001", vbTextCompare) = 0 Then
+        ws.Range("K9").Formula = "=IF($J9=" & q & q & "," & q & q & ",SUMIFS(Historique!$I$2:$I$5001,Historique!$A$2:$A$5001,$B$2,Historique!$C$2:$C$5001," & q & ">=" & q & "&$E$2,Historique!$C$2:$C$5001," & q & "<" & q & "&$H$2+1,Historique!$D$2:$D$5001,$J9))"
+        ws.Range("K9").AutoFill Destination:=ws.Range("K9:K10")
+    End If
+    If InStr(1, CStr(ws.Range("O9").Formula), "Historique!$I$2:$I$5001", vbTextCompare) = 0 Then
+        ws.Range("O9").Formula = "=IF(OR($M9=" & q & q & ",$N9=" & q & q & ")," & q & q & ",SUMIFS(Historique!$I$2:$I$5001,Historique!$A$2:$A$5001,$B$2,Historique!$C$2:$C$5001," & q & ">=" & q & "&$E$2,Historique!$C$2:$C$5001," & q & "<" & q & "&$H$2+1,Historique!$D$2:$D$5001,$M9,Historique!$E$2:$E$5001,$N9))"
+        ws.Range("O9").AutoFill Destination:=ws.Range("O9:O37")
+    End If
+    If InStr(1, CStr(ws.Range("S31").Formula), "Historique!$I$2:$I$5001", vbTextCompare) = 0 Then
+        ws.Range("S31").Formula = "=IF($R31=" & q & q & "," & q & q & ",SUMIFS(Historique!$I$2:$I$5001,Historique!$A$2:$A$5001,$B$2,Historique!$C$2:$C$5001," & q & ">=" & q & "&$R31,Historique!$C$2:$C$5001," & q & "<" & q & "&($R31+1)))"
+        ws.Range("S31").AutoFill Destination:=ws.Range("S31:S1126")
+    End If
+End Sub
+
+Private Sub ConfigurerChampNombreDossiers()
+    Dim lbl As MSForms.Label, lblBase As MSForms.Label, lblEntete As MSForms.Label
+    Dim cboTyp As MSForms.ComboBox, lblCommentaire As MSForms.Label, txtCommentaire As MSForms.TextBox
+    Dim lb As MSForms.ListBox, lbDMT As MSForms.ListBox
+    Dim x As Single, y As Single, h As Single, leftPos As Single, topPos As Single
+    Dim widths As Variant, names As Variant, i As Long, cumul As Single
+
+    Set cboTyp = Me.Controls("cboTypologie")
+    Set lblBase = Me.Controls("lblTypologie")
+    Me.Controls("lblH_Tache").Caption = UCase$(CStr(ThisWorkbook.Worksheets(SH_CFG).Range("H1").Value))
+    Me.Controls("lblDMTH_Tache").Caption = UCase$(CStr(ThisWorkbook.Worksheets(SH_CFG).Range("H1").Value))
+    Me.Controls("lblDMTTypologie").Caption = "DMT MOYENNE PAR PRODUIT / TYPOLOGIE - " & PersoIDCourant()
+    Me.Controls("lblGraphTitre").Caption = "DOSSIERS DU JOUR PAR PRODUIT"
+    Set lblCommentaire = Me.Controls("lblCommentaire")
+    Set txtCommentaire = Me.Controls("txtCommentaire")
+    y = cboTyp.Top + cboTyp.Height + 4
+
+    Set lbl = Me.Controls.Add("Forms.Label.1", "lblNombreDossiers", True)
+    With lbl
+        .Caption = "NOMBRE DE DOSSIERS"
+        .Left = cboTyp.Left: .Top = y: .Width = cboTyp.Width: .Height = lblBase.Height
+        .BackStyle = lblBase.BackStyle: .ForeColor = lblBase.ForeColor: .BackColor = lblBase.BackColor
+        .Font.Name = lblBase.Font.Name: .Font.Size = lblBase.Font.Size: .Font.Bold = lblBase.Font.Bold
+    End With
+    Set mCboNombreDossiers = Me.Controls.Add("Forms.ComboBox.1", "cboNombreDossiers", True)
+    With mCboNombreDossiers
+        .Left = cboTyp.Left: .Top = y + lbl.Height + 2: .Width = cboTyp.Width: .Height = cboTyp.Height
+        .Style = 2: .MatchRequired = True: .Enabled = False
+        .BackColor = RGB(230, 234, 238)
+    End With
+    For i = 2 To 101
+        mCboNombreDossiers.AddItem CStr(ThisWorkbook.Worksheets(SH_CFG).Cells(i, 11).Value)
+    Next i
+    If mCboNombreDossiers.ListCount > 0 Then mCboNombreDossiers.ListIndex = 0
+
+    h = mCboNombreDossiers.Top + mCboNombreDossiers.Height + 8 - lblCommentaire.Top
+    If h > 0 Then
+        lblCommentaire.Top = lblCommentaire.Top + h
+        txtCommentaire.Top = txtCommentaire.Top + h
+        txtCommentaire.Height = Application.Max(55, txtCommentaire.Height - h)
+    End If
+
+    ' Rebuild the display headers to match the new ten-column ListBox, preserving the current panel position.
+    Set lb = Me.Controls("lstRecap")
+    leftPos = lb.Left
+    Set lblBase = Me.Controls("lblH_Dossier")
+    topPos = lblBase.Top: h = lblBase.Height
+    widths = Array(58, 48, 82, 62, 78, 48, 55, 198)
+    names = Array("lblH_Dossier", "lblH_Nombre", "lblH_Date", "lblH_Tache", "lblH_Typo", "lblH_DMT", "lblH_Etat", "lblH_Comment")
+    names(0) = "lblH_Dossier"
+    Set lblEntete = Me.Controls.Add("Forms.Label.1", "lblH_Nombre", True)
+    For i = 0 To UBound(names)
+        If i = 1 Then
+            Set lbl = lblEntete
+            lbl.Caption = "NB DOSSIERS"
+            lbl.BackStyle = lblBase.BackStyle: lbl.BackColor = lblBase.BackColor: lbl.ForeColor = lblBase.ForeColor
+            lbl.Font.Name = lblBase.Font.Name: lbl.Font.Size = lblBase.Font.Size: lbl.Font.Bold = lblBase.Font.Bold
+            lbl.BorderStyle = lblBase.BorderStyle: lbl.TextAlign = 2
+        Else
+            Set lbl = Me.Controls(CStr(names(i)))
+        End If
+        lbl.Left = leftPos + cumul: lbl.Top = topPos: lbl.Width = widths(i): lbl.Height = h
+        cumul = cumul + widths(i)
+    Next i
+    lb.ColumnCount = 10
+    lb.ColumnWidths = "0 pt;58 pt;48 pt;82 pt;62 pt;78 pt;48 pt;55 pt;198 pt;0 pt"
+
+    Set lbDMT = Me.Controls("lstDMT")
+    lbDMT.ColumnCount = 4
+    lbDMT.ColumnWidths = "100 pt;205 pt;135 pt;160 pt"
+    topPos = Me.Controls("lblDMTH_Tache").Top: h = Me.Controls("lblDMTH_Tache").Height
+    leftPos = lbDMT.Left
+    Me.Controls("lblDMTH_Tache").Left = leftPos: Me.Controls("lblDMTH_Tache").Width = 100
+    Me.Controls("lblDMTH_Typo").Left = leftPos + 100: Me.Controls("lblDMTH_Typo").Width = 205
+    Set lbl = Me.Controls.Add("Forms.Label.1", "lblDMTH_Nombre", True)
+    lbl.Caption = "NB DOSSIERS": lbl.Left = leftPos + 305: lbl.Top = topPos: lbl.Width = 135: lbl.Height = h
+    lbl.BackStyle = Me.Controls("lblDMTH_Tache").BackStyle
+    lbl.BackColor = Me.Controls("lblDMTH_Tache").BackColor: lbl.ForeColor = Me.Controls("lblDMTH_Tache").ForeColor
+    lbl.Font.Name = Me.Controls("lblDMTH_Tache").Font.Name: lbl.Font.Size = Me.Controls("lblDMTH_Tache").Font.Size
+    lbl.Font.Bold = Me.Controls("lblDMTH_Tache").Font.Bold: lbl.BorderStyle = Me.Controls("lblDMTH_Tache").BorderStyle: lbl.TextAlign = 2
+    Me.Controls("lblDMTH_Moyenne").Left = leftPos + 440: Me.Controls("lblDMTH_Moyenne").Width = 160
+End Sub
+
+Private Sub MajChampNombreDossiers()
+    Dim task As String, typ As String
+    If mCboNombreDossiers Is Nothing Then Exit Sub
+    task = Trim$(CStr(Me.Controls("cboTache").Value))
+    typ = Trim$(CStr(Me.Controls("cboTypologie").Value))
+    mMajNombreDossiers = True
+    If EstTypologieMultiDossiers(task, typ) Then
+        mCboNombreDossiers.Enabled = Not (mChronoID > 0)
+        mCboNombreDossiers.BackColor = vbWhite
+        If Len(Trim$(CStr(mCboNombreDossiers.Value))) = 0 And mCboNombreDossiers.ListCount > 0 Then mCboNombreDossiers.ListIndex = 0
+    Else
+        If mCboNombreDossiers.ListCount > 0 Then mCboNombreDossiers.ListIndex = 0
+        mCboNombreDossiers.Enabled = False
+        mCboNombreDossiers.BackColor = RGB(230, 234, 238)
+    End If
+    mMajNombreDossiers = False
+End Sub
+
+Private Function EstTypologieMultiDossiers(ByVal task As String, ByVal typ As String) As Boolean
+    Dim cfg As Worksheet
+    Set cfg = ThisWorkbook.Worksheets(SH_CFG)
+    EstTypologieMultiDossiers = (StrComp(task, Trim$(CStr(cfg.Range("H2").Value)), vbTextCompare) = 0 _
+        And StrComp(typ, MULTI_DOSSIERS_TYPOLOGIE, vbTextCompare) = 0)
+End Function
+
+Private Function NombreDossiersSaisi(ByVal task As String, ByVal typ As String) As Long
+    Dim valeur As String, n As Long
+    If Not EstTypologieMultiDossiers(task, typ) Then
+        NombreDossiersSaisi = 1
+        Exit Function
+    End If
+    valeur = Trim$(CStr(mCboNombreDossiers.Value))
+    If Not IsNumeric(valeur) Then Err.Raise vbObjectError + 2160, "CMleasing", "Choisissez un nombre de dossiers entre 1 et 100."
+    n = CLng(valeur)
+    If n < 1 Or n > 100 Then Err.Raise vbObjectError + 2161, "CMleasing", "Le nombre de dossiers doit etre compris entre 1 et 100."
+    NombreDossiersSaisi = n
+End Function
+
+Private Sub ChargerLogo()
+    Dim cheminLogo As String
+    cheminLogo = ThisWorkbook.Path & Application.PathSeparator & "CMleasing_logo.jpg"
+    If Len(Dir$(cheminLogo)) = 0 Then Exit Sub
+    On Error Resume Next
+    Me.Controls("imgLogo").Picture = LoadPicture(cheminLogo)
+    On Error GoTo 0
+End Sub
+
+Private Sub ChargerGraphique()
+    Dim cfg As Worksheet, wt As Worksheet, wh As Worksheet, r As Long, last As Long, lastHist As Long
+    Dim task1 As String, task2 As String, task As String, state As String, cleLigne As String
+    Dim n1 As Long, n2 As Long, maxN As Long, width1 As Single, width2 As Single, nb As Long
+    Dim donnees As Variant, histData As Variant, cles As Object, debut As Date
+
+    Set cfg = ThisWorkbook.Worksheets(SH_CFG): Set wt = ThisWorkbook.Worksheets(SH_TEMP): Set wh = ThisWorkbook.Worksheets(SH_HIST)
+    Set cles = CreateObject("Scripting.Dictionary"): cles.CompareMode = vbTextCompare
+    task1 = Trim$(CStr(cfg.Range("H2").Value)): task2 = Trim$(CStr(cfg.Range("H3").Value))
+    If task1 = "" Then task1 = "Activite 1"
+    If task2 = "" Then task2 = "Activite 2"
+
+    last = wt.Cells(wt.Rows.Count, 1).End(xlUp).Row
+    If last >= 2 Then
+        donnees = wt.Range("A2:K" & last).Value2
+        For r = 1 To UBound(donnees, 1)
+            If Len(CStr(donnees(r, 1))) > 0 And IsDate(donnees(r, 4)) Then
+                debut = CDate(donnees(r, 4)): state = CStr(donnees(r, 8))
+                If DateValue(debut) = Date And state <> EtatSupprimee() Then
+                    nb = Val(donnees(r, 11)): If nb < 1 Then nb = 1
+                    cleLigne = CleLigneRecap(CStr(donnees(r, 2)), CStr(donnees(r, 3)), debut, CStr(donnees(r, 5)), CStr(donnees(r, 6)), CStr(donnees(r, 7)), nb)
+                    If Not cles.Exists(cleLigne) Then
+                        cles.Add cleLigne, True: task = Trim$(CStr(donnees(r, 5)))
+                        If StrComp(task, task1, vbTextCompare) = 0 Then n1 = n1 + nb
+                        If StrComp(task, task2, vbTextCompare) = 0 Then n2 = n2 + nb
+                    End If
+                End If
+            End If
+        Next r
+    End If
+
+    lastHist = wh.Cells(wh.Rows.Count, 1).End(xlUp).Row
+    If lastHist >= 2 Then
+        histData = wh.Range("A2:I" & lastHist).Value2
+        For r = 1 To UBound(histData, 1)
+            If Len(CStr(histData(r, 1))) > 0 And IsDate(histData(r, 3)) Then
+                debut = CDate(histData(r, 3))
+                If DateValue(debut) = Date Then
+                    nb = Val(histData(r, 9)): If nb < 1 Then nb = 1
+                    cleLigne = CleLigneRecap(CStr(histData(r, 1)), CStr(histData(r, 2)), debut, CStr(histData(r, 4)), CStr(histData(r, 5)), CStr(histData(r, 6)), nb)
+                    If Not cles.Exists(cleLigne) Then
+                        cles.Add cleLigne, True: task = Trim$(CStr(histData(r, 4)))
+                        If StrComp(task, task1, vbTextCompare) = 0 Then n1 = n1 + nb
+                        If StrComp(task, task2, vbTextCompare) = 0 Then n2 = n2 + nb
+                    End If
+                End If
+            End If
+        Next r
+    End If
+    Me.Controls("lblGraphTask1").Caption = task1: Me.Controls("lblGraphTask2").Caption = task2
+    Me.Controls("lblGraphValue1").Caption = CStr(n1): Me.Controls("lblGraphValue2").Caption = CStr(n2)
+    maxN = n1: If n2 > maxN Then maxN = n2
+    width1 = 1: width2 = 1
+    If maxN > 0 Then
+        width1 = Application.Max(1, Me.Controls("lblGraphTrack1").Width * n1 / maxN)
+        width2 = Application.Max(1, Me.Controls("lblGraphTrack2").Width * n2 / maxN)
+    End If
+    With Me.Controls("lblGraphBar1"): .Width = width1: .Visible = (n1 > 0): .ZOrder 0: End With
+    With Me.Controls("lblGraphBar2"): .Width = width2: .Visible = (n2 > 0): .ZOrder 0: End With
+End Sub
+
+Private Sub cmdAjouter_Click()
+    Ajouter
+End Sub
+
+Private Sub cmdTerminer_Click()
+    Terminer
+End Sub
+
+Private Sub cmdModifier_Click()
+    Modifier
+End Sub
+
+Private Sub cmdSupprimer_Click()
+    Supprimer
+End Sub
+
+Private Sub cmdEnregistrer_Click()
+    Enregistrer
+End Sub
+
+Private Sub cmdDashboard_Click()
+    Dashboard
+End Sub
+
+Private Sub cmdFermer_Click()
+    Fermer
+End Sub
+
+Private Sub cboTache_Change()
+    If Not mLoading Then TaskChanged
+End Sub
+
+Private Sub cboTypologie_Change()
+    If Not mLoading Then MajChampNombreDossiers
+End Sub
+
+Private Sub mCboNombreDossiers_Change()
+    If mMajNombreDossiers Then Exit Sub
+End Sub
+
+Private Sub lstRecap_Click()
+    If Not mLoading Then SelectionChanged
+End Sub
+
+Private Sub ChargerTaches()
+    Dim cfg As Worksheet, c As MSForms.ComboBox, r As Long, v As String
+    Set cfg = ThisWorkbook.Worksheets(SH_CFG)
+    Set c = Me.Controls("cboTache")
+    c.Clear
+    For r = 2 To 3
+        v = Trim$(CStr(cfg.Cells(r, 8).Value))
+        If v <> "" Then c.AddItem v
+    Next r
+    c.ListIndex = -1
+End Sub
+
+Private Sub TaskChanged()
+    Dim cfg As Worksheet, task As String, previous As String, col As Long, r As Long, derniereLigne As Long
+    If mLoading Then Exit Sub
+    ChargerTypologiesPourTache
+    MajChampNombreDossiers
+End Sub
+
+Private Sub ChargerTypologiesPourTache()
+    Dim cfg As Worksheet, task As String, previous As String, col As Long, r As Long, derniereLigne As Long
+    Dim c As MSForms.ComboBox, v As String, ancienChargement As Boolean
+    ancienChargement = mLoading
+    mLoading = True
+    Set cfg = ThisWorkbook.Worksheets(SH_CFG)
+    Set c = Me.Controls("cboTypologie")
+    previous = CStr(c.Value)
+    c.Clear
+    task = Trim$(CStr(Me.Controls("cboTache").Value))
+    If task = Trim$(CStr(cfg.Range("H2").Value)) Then
+        col = 9: derniereLigne = 24
+    ElseIf task = Trim$(CStr(cfg.Range("H3").Value)) Then
+        col = 10: derniereLigne = 7
+    Else
+        mLoading = ancienChargement
+        Exit Sub
+    End If
+    For r = 2 To derniereLigne
+        v = Trim$(CStr(cfg.Cells(r, col).Value))
+        If v <> "" Then c.AddItem v
+    Next r
+    For r = 0 To c.ListCount - 1
+        If StrComp(CStr(c.List(r)), previous, vbTextCompare) = 0 Then
+            c.ListIndex = r
+            mLoading = ancienChargement
+            Exit Sub
+        End If
+    Next r
+    c.ListIndex = -1
+    mLoading = ancienChargement
+End Sub
+
+Private Sub ChargerRecap()
+    ' Source unique du tableau quotidien : DATA_Temp.
+    Dim wt As Worksheet, r As Long, last As Long
+    Dim id As Long, etat As String, dateVal As Date, nb As Long
+    Dim lb As MSForms.ListBox, addedToday As Long, deletedToday As Long, savedToday As Long, pendingAll As Long
+    Dim donnees As Variant
+    Dim ancienChargement As Boolean, numeroErreur As Long, sourceErreur As String, descriptionErreur As String
+
+    ancienChargement = mLoading
+    mLoading = True
+    On Error GoTo EchecChargementRecap
+    Set wt = ThisWorkbook.Worksheets(SH_TEMP)
+    Set lb = Me.Controls("lstRecap")
+    lb.Clear
+    last = wt.Cells(wt.Rows.Count, 1).End(xlUp).Row
+    If last >= 2 Then
+        donnees = wt.Range("A2:K" & last).Value2
+        For r = 1 To UBound(donnees, 1)
+            If Len(CStr(donnees(r, 1))) > 0 Then
+                If IsNumeric(donnees(r, 1)) And LireDateCellule(donnees(r, 4), dateVal) Then
+                    etat = CStr(donnees(r, 8))
+                    If Int(CDbl(dateVal)) = Int(CDbl(Date)) And etat = EtatSupprimee() Then deletedToday = deletedToday + 1
+                    If etat <> EtatSupprimee() And _
+                       (Int(CDbl(dateVal)) = Int(CDbl(Date)) Or etat = EtatAjoutee() Or _
+                        etat = EtatEnCours() Or etat = EtatInterrompue()) Then
+                        id = CLng(donnees(r, 1)): nb = Val(donnees(r, 11)): If nb < 1 Then nb = 1
+                        AjouterLigneRecap lb, CStr(id), CStr(donnees(r, 3)), nb, dateVal, _
+                            CStr(donnees(r, 5)), CStr(donnees(r, 6)), CStr(donnees(r, 7)), _
+                            CStr(donnees(r, 2)), etat, donnees(r, 10), (etat = EtatEnCours())
+                        If Int(CDbl(dateVal)) = Int(CDbl(Date)) Then
+                            If etat = EtatAjoutee() Then addedToday = addedToday + 1
+                            If etat = EtatEnregistree() Then savedToday = savedToday + 1
+                        End If
+                        If etat = EtatAjoutee() Then pendingAll = pendingAll + 1
+                    End If
+                End If
+            End If
+        Next r
+    End If
+
+    Me.Controls("lblResume").Caption = "REALISATIONS DU " & UCase$(Format$(Date, "dd mmmm yyyy"))
+    Me.Controls("lblCarteAjouteesValeur").Caption = CStr(addedToday)
+    Me.Controls("lblCarteEnregistreesValeur").Caption = CStr(savedToday)
+    Me.Controls("lblCarteSupprimeesValeur").Caption = CStr(deletedToday)
+    Me.Controls("lblCarteAttenteValeur").Caption = CStr(pendingAll)
+    ChargerGraphique
+    ChargerMoyennesDMT
+    mLoading = ancienChargement
+    Exit Sub
+
+EchecChargementRecap:
+    numeroErreur = Err.Number: sourceErreur = Err.Source: descriptionErreur = Err.Description
+    mLoading = ancienChargement
+    Err.Raise numeroErreur, sourceErreur, descriptionErreur
+End Sub
+
+Private Function CleLigneRecap(ByVal agent As String, ByVal dossier As String, ByVal debut As Date, _
+                               ByVal task As String, ByVal typ As String, ByVal comment As String, _
+                               ByVal nombre As Long) As String
+    CleLigneRecap = Trim$(agent) & ChrW(30) & Trim$(dossier) & ChrW(30) & _
+                    Format$(debut, "yyyymmddhhnnss") & ChrW(30) & Trim$(task) & ChrW(30) & _
+                    Trim$(typ) & ChrW(30) & Trim$(comment) & ChrW(30) & CStr(nombre)
+End Function
+
+Private Sub AjouterLigneRecap(ByVal lb As MSForms.ListBox, ByVal idAffichage As String, _
+                              ByVal dossier As String, ByVal nombre As Long, ByVal debut As Date, _
+                              ByVal task As String, ByVal typ As String, ByVal comment As String, _
+                              ByVal agent As String, ByVal etat As String, ByVal dmt As Variant, ByVal actif As Boolean)
+    Dim idx As Long
+    lb.AddItem idAffichage: idx = lb.ListCount - 1
+    lb.List(idx, 1) = dossier: lb.List(idx, 2) = CStr(nombre)
+    lb.List(idx, 3) = Format$(debut, "dd/mm/yyyy hh:nn")
+    lb.List(idx, 4) = task: lb.List(idx, 5) = typ
+    If IsNumeric(dmt) Then
+        If CDbl(dmt) > 0 Then
+            lb.List(idx, 6) = FormaterDuree(CDbl(dmt))
+        ElseIf actif Then
+            lb.List(idx, 6) = FormaterDuree(CDbl(Now - debut))
+        Else
+            lb.List(idx, 6) = ""
+        End If
+    ElseIf actif Then
+        lb.List(idx, 6) = FormaterDuree(CDbl(Now - debut))
+    Else
+        lb.List(idx, 6) = ""
+    End If
+    lb.List(idx, 7) = etat: lb.List(idx, 8) = comment: lb.List(idx, 9) = agent
+End Sub
+
+Private Function PersoIDCourant() As String
+    Dim identifiant As String
+    identifiant = Trim$(CStr(Me.Controls("txtPersoID").Value))
+    If Len(identifiant) = 0 Then identifiant = Trim$(Environ$("USERNAME"))
+    If Len(identifiant) = 0 Then Err.Raise vbObjectError + 2130, "CMleasing", "Identifiant Windows (PersoID) introuvable."
+    Me.Controls("txtPersoID").Value = identifiant
+    PersoIDCourant = identifiant
+End Function
+
+Private Sub ChargerMoyennesDMT()
+    Dim d As Object, historiquesAvecDMT As Object
+    Dim cfg As Worksheet, wt As Worksheet, wh As Worksheet
+    Dim r As Long, last As Long, typ As String, task As String, cle As Variant
+    Dim derniereLigne As Long, stats As Variant, col As Long, typCfg As String
+    Dim agent As String, etat As String, cleLigne As String, duree As Double, nb As Long
+    Dim lb As MSForms.ListBox, activite As String, moyenne As String, separateur As Long
+    Dim histData As Variant, tempData As Variant
+
+    Set d = CreateObject("Scripting.Dictionary"): Set historiquesAvecDMT = CreateObject("Scripting.Dictionary")
+    d.CompareMode = vbTextCompare: historiquesAvecDMT.CompareMode = vbTextCompare
+    Set cfg = ThisWorkbook.Worksheets(SH_CFG): Set wt = ThisWorkbook.Worksheets(SH_TEMP): Set wh = ThisWorkbook.Worksheets(SH_HIST)
+    agent = PersoIDCourant()
+    For col = 9 To 10
+        task = Trim$(CStr(cfg.Cells(col - 7, 8).Value)): derniereLigne = IIf(col = 9, 24, 7)
+        For r = 2 To derniereLigne
+            typCfg = Trim$(CStr(cfg.Cells(r, col).Value))
+            If typCfg <> "" And task <> "" Then
+                cle = task & " / " & typCfg
+                If Not d.Exists(CStr(cle)) Then d.Add CStr(cle), Array(0#, 0&, 0&)
+            End If
+        Next r
+    Next col
+
+    last = wh.Cells(wh.Rows.Count, 1).End(xlUp).Row
+    If last >= 2 Then
+        histData = wh.Range("A2:I" & last).Value2
+        For r = 1 To UBound(histData, 1)
+            typ = Trim$(CStr(histData(r, 5))): task = Trim$(CStr(histData(r, 4)))
+            If typ <> "" And StrComp(Trim$(CStr(histData(r, 1))), agent, vbTextCompare) = 0 _
+               And LireDureeDMT(histData(r, 8), duree) Then
+                cleLigne = CleTraitementDMT(agent, histData(r, 2), histData(r, 3), task, typ, histData(r, 6))
+                If Not historiquesAvecDMT.Exists(cleLigne) Then
+                    cle = task & " / " & typ: stats = ValeurDMT(d, CStr(cle))
+                    nb = Val(histData(r, 9)): If nb < 1 Then nb = 1
+                    stats(0) = CDbl(stats(0)) + duree: stats(1) = CLng(stats(1)) + 1: stats(2) = CLng(stats(2)) + nb
+                    d(CStr(cle)) = stats: historiquesAvecDMT.Add cleLigne, True
+                End If
+            End If
+        Next r
+    End If
+
+    last = wt.Cells(wt.Rows.Count, 1).End(xlUp).Row
+    If last >= 2 Then
+        tempData = wt.Range("A2:K" & last).Value2
+        For r = 1 To UBound(tempData, 1)
+            typ = Trim$(CStr(tempData(r, 6))): task = Trim$(CStr(tempData(r, 5))): etat = CStr(tempData(r, 8))
+            If typ <> "" And StrComp(Trim$(CStr(tempData(r, 2))), agent, vbTextCompare) = 0 _
+               And (etat = EtatAjoutee() Or etat = EtatEnregistree()) _
+               And LireDureeDMT(tempData(r, 10), duree) Then
+                cleLigne = CleTraitementDMT(agent, tempData(r, 3), tempData(r, 4), task, typ, tempData(r, 7))
+                If Not historiquesAvecDMT.Exists(cleLigne) Then
+                    cle = task & " / " & typ: stats = ValeurDMT(d, CStr(cle))
+                    nb = Val(tempData(r, 11)): If nb < 1 Then nb = 1
+                    stats(0) = CDbl(stats(0)) + duree: stats(1) = CLng(stats(1)) + 1: stats(2) = CLng(stats(2)) + nb
+                    d(CStr(cle)) = stats: historiquesAvecDMT.Add cleLigne, True
+                End If
+            End If
+        Next r
+    End If
+
+    Set lb = Me.Controls("lstDMT"): lb.Clear
+    For Each cle In d.Keys
+        stats = d(cle): separateur = InStr(1, CStr(cle), " / ", vbTextCompare)
+        activite = Left$(CStr(cle), separateur - 1): typ = Mid$(CStr(cle), separateur + 3)
+        If CLng(stats(1)) = 0 Then moyenne = "N/A" Else moyenne = FormaterDuree(CDbl(stats(0)) / CLng(stats(1)))
+        lb.AddItem activite: lb.List(lb.ListCount - 1, 1) = typ
+        lb.List(lb.ListCount - 1, 2) = CStr(CLng(stats(2))): lb.List(lb.ListCount - 1, 3) = moyenne
+    Next cle
+End Sub
+
+Private Function LireDureeDMT(ByVal valeur As Variant, ByRef jours As Double) As Boolean
+    Dim parties As Variant
+    Dim heures As Double, minutes As Double, secondes As Double
+    On Error GoTo DureeInvalide
+    If IsNumeric(valeur) Then
+        jours = CDbl(valeur)
+        LireDureeDMT = (jours >= 0)
+        Exit Function
+    End If
+    parties = Split(Trim$(CStr(valeur)), ":")
+    If UBound(parties) = 2 And IsNumeric(parties(0)) And IsNumeric(parties(1)) And IsNumeric(parties(2)) Then
+        heures = CDbl(parties(0)): minutes = CDbl(parties(1)): secondes = CDbl(parties(2))
+        If minutes < 60 And secondes < 60 And heures >= 0 Then
+            jours = (heures * 3600# + minutes * 60# + secondes) / 86400#
+            LireDureeDMT = True
+            Exit Function
+        End If
+    End If
+DureeInvalide:
+    jours = 0
+    LireDureeDMT = False
+End Function
+
+Private Function CleTraitementDMT(ByVal agent As String, ByVal dossier As Variant, ByVal debut As Variant, _
+                                 ByVal task As String, ByVal typ As String, ByVal commentaire As Variant) As String
+    Dim dateCle As String
+    If IsDate(debut) Then
+        dateCle = Format$(CDate(debut), "yyyymmddhhnnss")
+    Else
+        dateCle = Trim$(CStr(debut))
+    End If
+    CleTraitementDMT = UCase$(Trim$(agent)) & ChrW(30) & UCase$(Trim$(CStr(dossier))) & ChrW(30) & _
+                       dateCle & ChrW(30) & UCase$(Trim$(task)) & ChrW(30) & UCase$(Trim$(typ)) & ChrW(30) & _
+                       UCase$(Trim$(CStr(commentaire)))
+End Function
+
+Private Function ValeurDMT(ByVal d As Object, ByVal typ As String) As Variant
+    If d.Exists(typ) Then
+        ValeurDMT = d(typ)
+    Else
+        ValeurDMT = Array(0#, 0&, 0&)
+    End If
+End Function
+
+Private Sub SelectionChanged()
+    Dim lb As MSForms.ListBox, id As Long, r As Long, wt As Worksheet
+    Dim task As String, typ As String, nombre As String
+    Dim cboTask As MSForms.ComboBox, cboTyp As MSForms.ComboBox
+    If mLoading Or mChronoID > 0 Then Exit Sub
+    Set lb = Me.Controls("lstRecap")
+    If lb.ListIndex < 0 Then Exit Sub
+    id = CLng(lb.List(lb.ListIndex, 0))
+    If id <= 0 Then mSelectedID = 0: Exit Sub
+    Set wt = ThisWorkbook.Worksheets(SH_TEMP): r = TrouverID(wt, id)
+    If r = 0 Then Exit Sub
+    mLoading = True: mSelectedID = id
+    Me.Controls("txtDossier").Value = CStr(wt.Cells(r, 3).Value)
+    Me.Controls("txtDateHeure").Value = Format$(CDate(wt.Cells(r, 4).Value), "dd/mm/yyyy hh:nn:ss")
+    task = CStr(wt.Cells(r, 5).Value): typ = CStr(wt.Cells(r, 6).Value)
+    Set cboTask = Me.Controls("cboTache"): Set cboTyp = Me.Controls("cboTypologie")
+    SelectionnerValeurCombo cboTask, task
+    Me.Controls("txtCommentaire").Value = CStr(wt.Cells(r, 7).Value)
+    ' The task must be selected before its dependent typology list is populated.
+    ChargerTypologiesPourTache
+    SelectionnerValeurCombo cboTyp, typ
+    MajChampNombreDossiers
+    nombre = CStr(Val(wt.Cells(r, 11).Value))
+    If Val(nombre) < 1 Then nombre = "1"
+    If Not SelectionnerValeurCombo(mCboNombreDossiers, nombre) Then
+        If mCboNombreDossiers.ListCount > 0 Then mCboNombreDossiers.ListIndex = 0
+    End If
+    mLoading = False
+End Sub
+
+Private Function SelectionnerValeurCombo(ByVal cbo As MSForms.ComboBox, ByVal valeur As String) As Boolean
+    Dim i As Long
+    cbo.ListIndex = -1
+    For i = 0 To cbo.ListCount - 1
+        If StrComp(CStr(cbo.List(i)), valeur, vbTextCompare) = 0 Then
+            cbo.ListIndex = i
+            SelectionnerValeurCombo = True
+            Exit Function
+        End If
+    Next i
+End Function
+
+Private Sub Ajouter()
+    Dim agent As String, dossier As String, task As String, typ As String, comment As String
+    Dim stamp As Date, wt As Worksheet, r As Long, id As Long, nbDossiers As Long
+    Dim etape As String, erreurNum As Long, erreurDesc As String, ligneEcrite As Boolean
+    etape = "validation de la saisie"
+    On Error GoTo EchecAjout
+    If mChronoID > 0 Then MsgBox "Terminez le traitement en cours avant d'en demarrer un autre.", vbExclamation, "Chronometre actif": Exit Sub
+    agent = PersoIDCourant(): dossier = Trim$(CStr(Me.Controls("txtDossier").Value))
+    task = Trim$(CStr(Me.Controls("cboTache").Value)): typ = Trim$(CStr(Me.Controls("cboTypologie").Value))
+    comment = CStr(Me.Controls("txtCommentaire").Value)
+    If dossier = "" Or task = "" Or typ = "" Or Trim$(comment) = "" Then
+        MsgBox "Renseignez le numero de dossier, la tache, la typologie et le commentaire obligatoire.", vbExclamation, "Saisie incomplete": Exit Sub
+    End If
+    If Not TypologieValide(task, typ) Then MsgBox "Cette typologie ne correspond pas a la tache selectionnee.", vbExclamation, "Typologie invalide": Exit Sub
+    nbDossiers = NombreDossiersSaisi(task, typ)
+    stamp = Now
+    If Doublon(agent, dossier, stamp, task, typ, comment, nbDossiers, 0) Then
+        MsgBox "Cette ligne existe deja pour cet agent aujourd'hui (commentaire et nombre compris).", vbExclamation, "Doublon": Exit Sub
+    End If
+    Set wt = ThisWorkbook.Worksheets(SH_TEMP)
+    etape = "calcul du prochain identifiant"
+    id = ProchainID(wt): r = ProchaineLigne(wt, 1)
+    etape = "ecriture de la ligne dans DATA_Temp"
+    wt.Cells(r, 1).Resize(1, 11).Value = Array(id, agent, dossier, stamp, task, typ, comment, EtatEnCours(), Empty, Empty, nbDossiers)
+    If Not IsNumeric(wt.Cells(r, 1).Value2) Or CLng(wt.Cells(r, 1).Value2) <> id _
+       Or CStr(wt.Cells(r, 8).Value2) <> EtatEnCours() Or Val(wt.Cells(r, 11).Value2) <> nbDossiers Then
+        Err.Raise vbObjectError + 2140, "CMleasing", "La ligne n'a pas ete confirmee dans DATA_Temp."
+    End If
+    ligneEcrite = True
+    wt.Cells(r, 4).NumberFormat = "dd/mm/yyyy hh:mm:ss": wt.Cells(r, 9).NumberFormat = "dd/mm/yyyy hh:mm:ss"
+    wt.Cells(r, 10).NumberFormat = "[h]:mm:ss": wt.Cells(r, 11).NumberFormat = "0"
+    etape = "affichage immediat de la ligne dans le tableau"
+    mChronoID = id: mChronoStart = stamp: mSelectedID = id: SetSaisieActive True
+    AjouterLigneRecapDepuisTemp wt, r
+    Me.Controls("lstRecap").ListIndex = Me.Controls("lstRecap").ListCount - 1
+    Me.Controls("lblChrono").Caption = "Traitement en cours : " & FormaterDuree(CDbl(Now - stamp))
+    Me.Controls("lblCarteAjouteesValeur").Caption = CStr(Val(Me.Controls("lblCarteAjouteesValeur").Caption) + 1)
+    Call ChargerGraphique
+    Call PlanifierTick
+    Me.Repaint
+    DoEvents
+    etape = "sauvegarde de la ligne ajoutee": ThisWorkbook.Save
+    Exit Sub
+EchecAjout:
+    erreurNum = Err.Number: erreurDesc = Err.Description
+    On Error Resume Next
+    If Not wt Is Nothing And r >= 2 And id > 0 Then
+        If IsNumeric(wt.Cells(r, 1).Value2) And CLng(wt.Cells(r, 1).Value2) = id Then
+            mChronoID = id: mChronoStart = CDate(wt.Cells(r, 4).Value): mSelectedID = id: SetSaisieActive True
+            If Not RecapContientID(id) Then AjouterLigneRecapDepuisTemp wt, r
+            PlanifierTick: Me.Repaint
+        End If
+    End If
+    On Error GoTo 0
+    If ligneEcrite Then
+        MsgBox "La ligne est dans DATA_Temp et reste visible dans la UserForm. Etape : " & etape & vbCrLf & "Erreur " & erreurNum & " : " & erreurDesc & vbCrLf & "Identifiant : " & CStr(id), vbExclamation, "CMleasing - Ajout"
+    Else
+        MsgBox "L'ajout a echoue a l'etape : " & etape & vbCrLf & "Erreur " & erreurNum & " : " & erreurDesc & vbCrLf & "Identifiant : " & IIf(id > 0, CStr(id), "non cree"), vbCritical, "CMleasing - Ajout"
+    End If
+End Sub
+
+Private Function RecapContientID(ByVal id As Long) As Boolean
+    Dim lb As MSForms.ListBox, i As Long
+    Set lb = Me.Controls("lstRecap")
+    For i = 0 To lb.ListCount - 1
+        If IsNumeric(lb.List(i, 0)) Then
+            If CLng(lb.List(i, 0)) = id Then
+                RecapContientID = True
+                Exit Function
+            End If
+        End If
+    Next i
+End Function
+
+Private Sub AjouterLigneRecapDepuisTemp(ByVal wt As Worksheet, ByVal r As Long)
+    Dim lb As MSForms.ListBox, etat As String, debut As Date, dmt As Variant, nb As Long
+    Set lb = Me.Controls("lstRecap"): etat = CStr(wt.Cells(r, 8).Value): debut = CDate(wt.Cells(r, 4).Value)
+    dmt = wt.Cells(r, 10).Value2: nb = Val(wt.Cells(r, 11).Value): If nb < 1 Then nb = 1
+    AjouterLigneRecap lb, CStr(wt.Cells(r, 1).Value), CStr(wt.Cells(r, 3).Value), nb, debut, _
+        CStr(wt.Cells(r, 5).Value), CStr(wt.Cells(r, 6).Value), CStr(wt.Cells(r, 7).Value), _
+        CStr(wt.Cells(r, 2).Value), etat, dmt, (etat = EtatEnCours())
+End Sub
+
+Private Sub ActualiserLigneRecapDepuisTemp(ByVal wt As Worksheet, ByVal r As Long)
+    Dim lb As MSForms.ListBox, id As Long, idx As Long, i As Long
+    Dim debut As Date, dmt As Variant, etat As String, nb As Long
+    Set lb = Me.Controls("lstRecap")
+    id = CLng(wt.Cells(r, 1).Value): idx = -1
+    For i = 0 To lb.ListCount - 1
+        If IsNumeric(lb.List(i, 0)) Then
+            If CLng(lb.List(i, 0)) = id Then idx = i: Exit For
+        End If
+    Next i
+    If idx < 0 Then
+        AjouterLigneRecapDepuisTemp wt, r
+        Exit Sub
+    End If
+
+    debut = CDate(wt.Cells(r, 4).Value): etat = CStr(wt.Cells(r, 8).Value)
+    dmt = wt.Cells(r, 10).Value2: nb = Val(wt.Cells(r, 11).Value): If nb < 1 Then nb = 1
+    lb.List(idx, 1) = CStr(wt.Cells(r, 3).Value)
+    lb.List(idx, 2) = CStr(nb)
+    lb.List(idx, 3) = Format$(debut, "dd/mm/yyyy hh:nn")
+    lb.List(idx, 4) = CStr(wt.Cells(r, 5).Value)
+    lb.List(idx, 5) = CStr(wt.Cells(r, 6).Value)
+    If IsNumeric(dmt) Then
+        If CDbl(dmt) > 0 Then
+            lb.List(idx, 6) = FormaterDuree(CDbl(dmt))
+        ElseIf etat = EtatEnCours() Then
+            lb.List(idx, 6) = FormaterDuree(CDbl(Now - debut))
+        Else
+            lb.List(idx, 6) = ""
+        End If
+    ElseIf etat = EtatEnCours() Then
+        lb.List(idx, 6) = FormaterDuree(CDbl(Now - debut))
+    Else
+        lb.List(idx, 6) = ""
+    End If
+    lb.List(idx, 7) = etat
+    lb.List(idx, 8) = CStr(wt.Cells(r, 7).Value)
+    lb.List(idx, 9) = CStr(wt.Cells(r, 2).Value)
+End Sub
+
+Private Sub RetirerLigneRecapParID(ByVal id As Long)
+    Dim lb As MSForms.ListBox, i As Long
+    Set lb = Me.Controls("lstRecap")
+    For i = lb.ListCount - 1 To 0 Step -1
+        If IsNumeric(lb.List(i, 0)) Then
+            If CLng(lb.List(i, 0)) = id Then lb.RemoveItem i: Exit For
+        End If
+    Next i
+End Sub
+
+Private Sub Terminer()
+    Dim wt As Worksheet, r As Long, fin As Date, duree As Double, idTermine As Long
+    If mChronoID = 0 Then MsgBox "Aucun traitement n'est en cours.", vbInformation, "Chronometre": Exit Sub
+    Set wt = ThisWorkbook.Worksheets(SH_TEMP): idTermine = mChronoID: r = TrouverID(wt, idTermine)
+    If r = 0 Then MsgBox "La ligne chronometree est introuvable.", vbCritical, "Chronometre": Exit Sub
+    fin = Now: duree = CDbl(fin - mChronoStart): If duree < 0 Then duree = 0
+    wt.Cells(r, 8).Value = EtatAjoutee(): wt.Cells(r, 9).Value = fin: wt.Cells(r, 9).NumberFormat = "dd/mm/yyyy hh:mm:ss"
+    wt.Cells(r, 10).Value = duree: wt.Cells(r, 10).NumberFormat = "[h]:mm:ss"
+    ActualiserLigneRecapDepuisTemp wt, r
+    AnnulerTick: mChronoID = 0: SetSaisieActive False
+    Me.Controls("lblChrono").Caption = "Derniere DMT : " & FormaterDuree(duree): Me.Repaint: DoEvents
+    ThisWorkbook.Save
+    On Error Resume Next
+    Call ChargerGraphique
+    Call ChargerMoyennesDMT
+    On Error GoTo 0
+    Me.Controls("lblChrono").Caption = "Derniere DMT : " & FormaterDuree(duree)
+    MsgBox "Traitement termine. DMT : " & FormaterDuree(duree), vbInformation, "CMleasing"
+End Sub
+
+Private Sub PlanifierTick()
+    On Error Resume Next
+    If mChronoID = 0 Then Exit Sub
+    CMNextTick = Now + TimeSerial(0, 0, 1)
+    Application.OnTime EarliestTime:=CMNextTick, Procedure:="'" & Replace(ThisWorkbook.Name, "'", "''") & "'!TickChronoCMleasing", Schedule:=True
+    On Error GoTo 0
+End Sub
+
+Private Sub AnnulerTick()
+    On Error Resume Next
+    If CMNextTick > 0 Then Application.OnTime EarliestTime:=CMNextTick, Procedure:="'" & Replace(ThisWorkbook.Name, "'", "''") & "'!TickChronoCMleasing", Schedule:=False
+    On Error GoTo 0
+End Sub
+
+Public Sub ActualiserChrono()
+    Dim lb As MSForms.ListBox, i As Long
+    If mChronoID > 0 Then
+        Me.Controls("lblChrono").Caption = "Traitement en cours : " & FormaterDuree(CDbl(Now - mChronoStart))
+        Set lb = Me.Controls("lstRecap")
+        For i = 0 To lb.ListCount - 1
+            If CLng(lb.List(i, 0)) = mChronoID Then
+                lb.List(i, 6) = FormaterDuree(CDbl(Now - mChronoStart))
+                Exit For
+            End If
+        Next i
+        PlanifierTick
+    End If
+End Sub
+
+Private Sub SetSaisieActive(ByVal actif As Boolean)
+    Me.Controls("txtDossier").Enabled = Not actif
+    Me.Controls("txtCommentaire").Enabled = Not actif
+    Me.Controls("cboTache").Enabled = Not actif
+    Me.Controls("cboTypologie").Enabled = Not actif
+    Me.Controls("cmdAjouter").Enabled = Not actif
+    Me.Controls("cmdTerminer").Enabled = actif
+    Me.Controls("cmdModifier").Enabled = Not actif
+    Me.Controls("cmdSupprimer").Enabled = Not actif
+    Me.Controls("cmdEnregistrer").Enabled = Not actif
+    If Not mCboNombreDossiers Is Nothing Then
+        If actif Then
+            mCboNombreDossiers.Enabled = False
+        Else
+            MajChampNombreDossiers
+        End If
+    End If
+    If Not actif Then
+        mSelectedID = 0
+        ViderChamps
+    End If
+End Sub
+
+Private Function FormaterDuree(ByVal jours As Double) As String
+    Dim secondes As Long, heures As Long, minutes As Long
+    secondes = CLng(Application.Max(0, jours * 86400))
+    heures = secondes \ 3600
+    minutes = (secondes Mod 3600) \ 60
+    FormaterDuree = Format$(heures, "00") & ":" & Format$(minutes, "00") & ":" & Format$(secondes Mod 60, "00")
+End Function
+
+Private Sub Modifier()
+    Dim wt As Worksheet, r As Long, dossier As String, task As String, typ As String, comment As String, nbDossiers As Long
+    Dim idModifie As Long
+    If mChronoID > 0 Then MsgBox "Terminez le chronometre avant toute modification.", vbExclamation, "Chronometre actif": Exit Sub
+    If mSelectedID = 0 Then MsgBox "Selectionnez d'abord une ligne modifiable dans le recapitulatif.", vbExclamation, "Aucune ligne selectionnee": Exit Sub
+    Set wt = ThisWorkbook.Worksheets(SH_TEMP): r = TrouverID(wt, mSelectedID)
+    If r = 0 Then MsgBox "La ligne selectionnee est introuvable ou deja enregistree.", vbExclamation, "Modification impossible": Exit Sub
+    If CStr(wt.Cells(r, 8).Value) <> EtatAjoutee() Then MsgBox "Seules les lignes Ajoutees non enregistrees peuvent etre modifiees.", vbExclamation, "Modification impossible": Exit Sub
+    idModifie = mSelectedID
+    dossier = Trim$(CStr(Me.Controls("txtDossier").Value)): task = Trim$(CStr(Me.Controls("cboTache").Value))
+    typ = Trim$(CStr(Me.Controls("cboTypologie").Value)): comment = CStr(Me.Controls("txtCommentaire").Value)
+    If dossier = "" Or task = "" Or typ = "" Or Trim$(comment) = "" Or Not TypologieValide(task, typ) Then
+        MsgBox "Verifiez le numero de dossier, la tache, la typologie et le commentaire obligatoire.", vbExclamation, "Saisie invalide": Exit Sub
+    End If
+    nbDossiers = NombreDossiersSaisi(task, typ)
+    If Doublon(CStr(wt.Cells(r, 2).Value), dossier, CDate(wt.Cells(r, 4).Value), task, typ, comment, nbDossiers, mSelectedID) Then
+        MsgBox "Cette modification creerait un doublon.", vbExclamation, "Doublon": Exit Sub
+    End If
+    If MsgBox("Confirmer la modification de la ligne " & mSelectedID & " ?", vbYesNo + vbQuestion, "Modifier une ligne") <> vbYes Then Exit Sub
+    wt.Cells(r, 3).Value = dossier: wt.Cells(r, 5).Value = task: wt.Cells(r, 6).Value = typ
+    wt.Cells(r, 7).Value = comment: wt.Cells(r, 8).Value = EtatAjoutee(): wt.Cells(r, 11).Value = nbDossiers
+    ThisWorkbook.Save
+    ActualiserLigneRecapDepuisTemp wt, r
+    mSelectedID = idModifie
+    On Error Resume Next
+    Call ChargerGraphique
+    Call ChargerMoyennesDMT
+    On Error GoTo 0
+    MsgBox "La ligne " & mSelectedID & " a ete modifiee.", vbInformation, "CMleasing"
+End Sub
+
+Private Sub Supprimer()
+    Dim wt As Worksheet, r As Long, id As Long
+    If mChronoID > 0 Then MsgBox "Terminez le chronometre avant toute suppression.", vbExclamation, "Chronometre actif": Exit Sub
+    If mSelectedID = 0 Then
+        MsgBox "Selectionnez d'abord une ligne dans le recapitulatif.", vbExclamation, "Aucune ligne selectionnee"
+        Exit Sub
+    End If
+    id = mSelectedID
+    Set wt = ThisWorkbook.Worksheets(SH_TEMP)
+    r = TrouverID(wt, id)
+    If r = 0 Then
+        MsgBox "La ligne selectionnee est introuvable.", vbExclamation, "Suppression impossible"
+        Exit Sub
+    End If
+    If CStr(wt.Cells(r, 8).Value) <> EtatAjoutee() And CStr(wt.Cells(r, 8).Value) <> EtatInterrompue() Then
+        MsgBox "Seules les lignes Ajoutees ou interrompues non enregistrees peuvent etre supprimees.", vbExclamation, "Suppression impossible"
+        Exit Sub
+    End If
+    If MsgBox("Confirmer la suppression de la ligne " & id & " ?" & vbCrLf & "Elle sera retiree du recapitulatif.", vbYesNo + vbQuestion, "Supprimer une ligne") <> vbYes Then Exit Sub
+    wt.Cells(r, 8).Value = EtatSupprimee()
+    ThisWorkbook.Save
+    RetirerLigneRecapParID id
+    mSelectedID = 0
+    ViderChamps
+    On Error Resume Next
+    Call ChargerGraphique
+    Call ChargerMoyennesDMT
+    On Error GoTo 0
+    MsgBox "La ligne " & id & " est supprimee du recapitulatif.", vbInformation, "CMleasing"
+End Sub
+
+Private Sub Enregistrer()
+    Dim wt As Worksheet, wh As Worksheet
+    Dim r As Long, last As Long, id As Long, total As Long, savedCount As Long
+    Dim agent As String, csvPath As String, stamp As Date
+    Dim errNum As Long, errDesc As String
+    If mChronoID > 0 Then MsgBox "Terminez le traitement en cours avant l'export CSV.", vbExclamation, "Chronometre actif": Exit Sub
+
+    Set wt = ThisWorkbook.Worksheets(SH_TEMP)
+    last = wt.Cells(wt.Rows.Count, 1).End(xlUp).Row
+    For r = 2 To last
+        If CStr(wt.Cells(r, 8).Value) = EtatAjoutee() Then total = total + 1
+    Next r
+    If total = 0 Then
+        MsgBox "Aucune ligne ajoutee n'attend d'enregistrement.", vbInformation, "CMleasing"
+        Exit Sub
+    End If
+    If MsgBox("Enregistrer les " & total & " ligne(s) ajoutee(s) dans les CSV du dossier defini en Configuration!B9 ?", _
+              vbYesNo + vbQuestion, "Confirmer l'enregistrement") <> vbYes Then Exit Sub
+
+    On Error GoTo GestionErreur
+    Set wh = ThisWorkbook.Worksheets(SH_HIST)
+    For r = 2 To last
+        If CStr(wt.Cells(r, 8).Value) = EtatAjoutee() Then
+            id = CLng(wt.Cells(r, 1).Value)
+            agent = Trim$(CStr(wt.Cells(r, 2).Value))
+            If Len(agent) = 0 Then
+                agent = PersoIDCourant()
+                wt.Cells(r, 2).Value = agent
+            End If
+            stamp = CDate(wt.Cells(r, 4).Value)
+            csvPath = CheminCsv(agent, stamp)
+            AppendCSV csvPath, wt, r
+            AjouterHistorique wh, wt, r
+            wt.Cells(r, 8).Value = EtatEnregistree()
+            ActualiserLigneRecapDepuisTemp wt, r
+            savedCount = savedCount + 1
+        End If
+    Next r
+
+    ThisWorkbook.Save
+    mSelectedID = 0
+    ViderChamps
+    On Error Resume Next
+    Call ChargerGraphique
+    Call ChargerMoyennesDMT
+    On Error GoTo 0
+    MsgBox savedCount & " ligne(s) enregistree(s) dans le(s) CSV et conservee(s) dans le recapitulatif du jour.", vbInformation, "CMleasing"
+    Exit Sub
+
+GestionErreur:
+    errNum = Err.Number
+    errDesc = Err.Description
+    On Error Resume Next
+    ThisWorkbook.Save
+    mSelectedID = 0
+    ViderChamps
+    Call ChargerGraphique
+    Call ChargerMoyennesDMT
+    On Error GoTo 0
+    MsgBox savedCount & " ligne(s) sur " & total & " enregistree(s). Echec sur la ligne " & id & ": " & _
+           errNum & " - " & errDesc & vbCrLf & _
+           "Les lignes deja enregistrees sont marquees dans DATA_Temp; les autres restent en attente.", _
+           vbCritical, "Erreur CSV"
+End Sub
+
+Private Sub Dashboard()
+    On Error GoTo GestionErreur
+    ThisWorkbook.Activate
+    With ThisWorkbook.Worksheets("Dashboard")
+        .Visible = xlSheetVisible
+        .Activate
+    End With
+    ThisWorkbook.Worksheets("Dashboard").Calculate
+    Exit Sub
+GestionErreur:
+    MsgBox "Impossible d'ouvrir la feuille Dashboard : " & Err.Description, vbExclamation, "CMleasing"
+End Sub
+
+Private Sub InterrompreChronoPourFermeture()
+    Dim wt As Worksheet, r As Long, id As Long
+    If mChronoID <= 0 Then Exit Sub
+    id = mChronoID
+    Set wt = ThisWorkbook.Worksheets(SH_TEMP)
+    r = TrouverID(wt, id)
+    If r > 0 Then
+        wt.Cells(r, 8).Value = EtatInterrompue()
+        wt.Cells(r, 9).Value = Now
+        wt.Cells(r, 9).NumberFormat = "dd/mm/yyyy hh:mm:ss"
+        wt.Cells(r, 10).ClearContents
+        ActualiserLigneRecapDepuisTemp wt, r
+    End If
+    AnnulerTick
+    mChronoID = 0
+    SetSaisieActive False
+    Me.Controls("lblChrono").Caption = "Traitement interrompu et conserve dans le classeur."
+End Sub
+
+Private Sub Fermer()
+    Dim nb As Long, reponse As VbMsgBoxResult, chronoActif As Boolean, avertissement As String
+    On Error GoTo EchecFermeture
+    nb = NombreEnAttente
+    chronoActif = (mChronoID > 0)
+    If nb > 0 Then
+        avertissement = "Il reste " & nb & " ligne(s) ajoutee(s) qui ne sont pas encore exportees dans le CSV."
+    End If
+    If chronoActif Then
+        If Len(avertissement) > 0 Then avertissement = avertissement & vbCrLf & vbCrLf
+        avertissement = avertissement & "Un traitement est encore en cours; il sera conserve avec l'etat Interrompue et sans DMT validee."
+    End If
+    If Len(avertissement) > 0 Then
+        avertissement = avertissement & vbCrLf & vbCrLf & _
+            "En fermant, le classeur sera sauvegarde. Les lignes non exportees resteront dans DATA_Temp et les lignes validees dans Historique, puis seront rechargees a la prochaine ouverture." & _
+            vbCrLf & vbCrLf & "Fermer la UserForm sans exporter les lignes en attente ?"
+        reponse = MsgBox(avertissement, vbYesNo + vbExclamation, "Lignes non exportees")
+    Else
+        avertissement = "Aucune ligne n'attend l'export CSV." & vbCrLf & _
+            "Les realisations de la journee resteront conservees et seront rechargees a la prochaine ouverture." & _
+            vbCrLf & vbCrLf & "Voulez-vous fermer la UserForm ?"
+        reponse = MsgBox(avertissement, vbYesNo + vbQuestion, "Fermer la saisie quotidienne")
+    End If
+    If reponse <> vbYes Then Exit Sub
+    If chronoActif Then InterrompreChronoPourFermeture
+    ThisWorkbook.Save
+    mAllowClose = True
+    Unload Me
+    Exit Sub
+EchecFermeture:
+    mAllowClose = False
+    MsgBox "Le formulaire reste ouvert car l'enregistrement du classeur a echoue : " & _
+           Err.Number & " - " & Err.Description, vbCritical, "CMleasing - Sauvegarde"
+End Sub
+
+Private Sub UserForm_QueryClose(Cancel As Integer, CloseMode As Integer)
+    If Not mAllowClose Then
+        Cancel = True
+        Fermer
+    End If
+End Sub
+
+Private Function NombreEnAttente() As Long
+    Dim wt As Worksheet, last As Long, r As Long, donnees As Variant
+    Set wt = ThisWorkbook.Worksheets(SH_TEMP)
+    last = wt.Cells(wt.Rows.Count, 1).End(xlUp).Row
+    If last < 2 Then Exit Function
+    donnees = wt.Range("H2:H" & last).Value2
+    For r = 1 To UBound(donnees, 1)
+        If CStr(donnees(r, 1)) = EtatAjoutee() Then NombreEnAttente = NombreEnAttente + 1
+    Next r
+End Function
+
+Private Sub ViderChamps()
+    mSelectedID = 0
+    Me.Controls("txtDossier").Value = ""
+    Me.Controls("txtCommentaire").Value = ""
+    Me.Controls("txtDateHeure").Value = Format$(Now, "dd/mm/yyyy hh:nn:ss")
+    Me.Controls("cboTache").ListIndex = -1
+    Me.Controls("cboTypologie").Clear
+    If Not mCboNombreDossiers Is Nothing Then
+        mMajNombreDossiers = True
+        If mCboNombreDossiers.ListCount > 0 Then mCboNombreDossiers.ListIndex = 0
+        mCboNombreDossiers.Enabled = False
+        mCboNombreDossiers.BackColor = RGB(230, 234, 238): mMajNombreDossiers = False
+    End If
+    Me.Controls("lstRecap").ListIndex = -1
+End Sub
+
+Private Function EtatEnCours() As String
+    EtatEnCours = "En cours"
+End Function
+
+Private Function EtatInterrompue() As String
+    EtatInterrompue = "Interrompue"
+End Function
+
+Private Sub MarquerChronosInterrompus()
+    Dim wt As Worksheet, r As Long, last As Long, modifie As Boolean
+    Set wt = ThisWorkbook.Worksheets(SH_TEMP)
+    last = wt.Cells(wt.Rows.Count, 1).End(xlUp).Row
+    For r = 2 To last
+        If CStr(wt.Cells(r, 8).Value) = EtatEnCours() _
+           Or (CStr(wt.Cells(r, 8).Value) = EtatAjoutee() _
+               And (Len(CStr(wt.Cells(r, 9).Value)) = 0 Or Len(CStr(wt.Cells(r, 10).Value)) = 0)) Then
+            wt.Cells(r, 8).Value = EtatInterrompue()
+            modifie = True
+        End If
+    Next r
+End Sub
+
+Private Function EtatAjoutee() As String
+    EtatAjoutee = "Ajout" & ChrW(233) & "e"
+End Function
+
+Private Function EtatSupprimee() As String
+    EtatSupprimee = "Supprim" & ChrW(233) & "e"
+End Function
+
+Private Function EtatEnregistree() As String
+    EtatEnregistree = "Enregistr" & ChrW(233) & "e"
+End Function
+
+Private Function TypologieValide(ByVal task As String, ByVal typ As String) As Boolean
+    Dim cfg As Worksheet, col As Long, r As Long, derniereLigne As Long
+    Set cfg = ThisWorkbook.Worksheets(SH_CFG)
+    If StrComp(task, CStr(cfg.Range("H2").Value), vbTextCompare) = 0 Then
+        col = 9: derniereLigne = 24
+    ElseIf StrComp(task, CStr(cfg.Range("H3").Value), vbTextCompare) = 0 Then
+        col = 10: derniereLigne = 7
+    Else
+        Exit Function
+    End If
+    For r = 2 To derniereLigne
+        If StrComp(Trim$(CStr(cfg.Cells(r, col).Value)), typ, vbTextCompare) = 0 And Len(typ) > 0 Then
+            TypologieValide = True
+            Exit Function
+        End If
+    Next r
+End Function
+
+Private Function Doublon(ByVal agent As String, ByVal dossier As String, ByVal jour As Date, ByVal task As String, ByVal typ As String, ByVal comment As String, ByVal nombre As Long, ByVal ignoreID As Long) As Boolean
+    Dim sh As Worksheet, r As Long, last As Long, donnees As Variant
+    Set sh = ThisWorkbook.Worksheets(SH_TEMP)
+    last = sh.Cells(sh.Rows.Count, 1).End(xlUp).Row
+    If last >= 2 Then
+        donnees = sh.Range("A2:K" & last).Value2
+        For r = 1 To UBound(donnees, 1)
+            If Val(donnees(r, 1)) <> ignoreID And Len(CStr(donnees(r, 1))) > 0 _
+               And IsDate(donnees(r, 4)) And CStr(donnees(r, 8)) <> EtatSupprimee() Then
+                If CStr(donnees(r, 2)) = agent And StrComp(CStr(donnees(r, 3)), dossier, vbTextCompare) = 0 _
+                    And DateValue(CDate(donnees(r, 4))) = DateValue(jour) _
+                    And StrComp(CStr(donnees(r, 5)), task, vbTextCompare) = 0 _
+                    And StrComp(CStr(donnees(r, 6)), typ, vbTextCompare) = 0 _
+                    And StrComp(Trim$(CStr(donnees(r, 7))), Trim$(comment), vbTextCompare) = 0 _
+                    And IIf(Val(donnees(r, 11)) < 1, 1, Val(donnees(r, 11))) = nombre Then
+                    Doublon = True
+                    Exit Function
+                End If
+            End If
+        Next r
+    End If
+
+    Set sh = ThisWorkbook.Worksheets(SH_HIST)
+    last = sh.Cells(sh.Rows.Count, 1).End(xlUp).Row
+    If last >= 2 Then
+        donnees = sh.Range("A2:I" & last).Value2
+        For r = 1 To UBound(donnees, 1)
+            If Len(CStr(donnees(r, 1))) > 0 And IsDate(donnees(r, 3)) Then
+                If StrComp(CStr(donnees(r, 1)), agent, vbTextCompare) = 0 _
+                    And StrComp(CStr(donnees(r, 2)), dossier, vbTextCompare) = 0 _
+                    And DateValue(CDate(donnees(r, 3))) = DateValue(jour) _
+                    And StrComp(CStr(donnees(r, 4)), task, vbTextCompare) = 0 _
+                    And StrComp(CStr(donnees(r, 5)), typ, vbTextCompare) = 0 _
+                    And StrComp(Trim$(CStr(donnees(r, 6))), Trim$(comment), vbTextCompare) = 0 _
+                    And IIf(Val(donnees(r, 9)) < 1, 1, Val(donnees(r, 9))) = nombre Then
+                    Doublon = True
+                    Exit Function
+                End If
+            End If
+        Next r
+    End If
+End Function
+
+Private Function ProchainID(ByVal sh As Worksheet) As Long
+    Dim last As Long, r As Long, mx As Long, valeurs As Variant, valeur As Variant
+    last = sh.Cells(sh.Rows.Count, 1).End(xlUp).Row
+    If last < 2 Then
+        ProchainID = 1
+        Exit Function
+    End If
+
+    ' Une plage A2:A2 renvoie une valeur simple, pas un tableau 2D.
+    ' Traiter ce cas a part evite l'erreur 13 au deuxieme ajout.
+    If last = 2 Then
+        valeur = sh.Cells(2, 1).Value2
+        If Not IsError(valeur) Then
+            If IsNumeric(valeur) Then mx = CLng(valeur)
+        End If
+    Else
+        valeurs = sh.Range("A2:A" & last).Value2
+        For r = 1 To UBound(valeurs, 1)
+            valeur = valeurs(r, 1)
+            If Not IsError(valeur) Then
+                If IsNumeric(valeur) Then
+                    If CLng(valeur) > mx Then mx = CLng(valeur)
+                End If
+            End If
+        Next r
+    End If
+    ProchainID = mx + 1
+End Function
+
+Private Function ProchaineLigne(ByVal sh As Worksheet, ByVal col As Long) As Long
+    ProchaineLigne = sh.Cells(sh.Rows.Count, col).End(xlUp).Row + 1
+    If ProchaineLigne < 2 Then ProchaineLigne = 2
+End Function
+
+Private Function TrouverID(ByVal sh As Worksheet, ByVal id As Long) As Long
+    Dim last As Long, resultat As Variant
+    last = sh.Cells(sh.Rows.Count, 1).End(xlUp).Row
+    If last < 2 Then Exit Function
+    resultat = Application.Match(id, sh.Range("A2:A" & last), 0)
+    If Not IsError(resultat) Then TrouverID = CLng(resultat) + 1
+End Function
+
+Private Sub AjouterHistorique(ByVal wh As Worksheet, ByVal wt As Worksheet, ByVal sourceRow As Long)
+    Dim r As Long
+    r = ProchaineLigne(wh, 1)
+    wh.Cells(r, 1).Resize(1, 9).Value = Array(wt.Cells(sourceRow, 2).Value, wt.Cells(sourceRow, 3).Value, wt.Cells(sourceRow, 4).Value, wt.Cells(sourceRow, 5).Value, wt.Cells(sourceRow, 6).Value, wt.Cells(sourceRow, 7).Value, wt.Cells(sourceRow, 9).Value, wt.Cells(sourceRow, 10).Value, wt.Cells(sourceRow, 11).Value)
+    wh.Cells(r, 3).NumberFormat = "dd/mm/yyyy hh:mm:ss": wh.Cells(r, 7).NumberFormat = "dd/mm/yyyy hh:mm:ss"
+    wh.Cells(r, 8).NumberFormat = "[h]:mm:ss": wh.Cells(r, 9).NumberFormat = "0"
+End Sub
+
+Private Function CheminCsv(ByVal agent As String, ByVal stamp As Date) As String
+    Dim base As String, root As String, folder As String, fileName As String
+
+    base = Trim$(CStr(ThisWorkbook.Worksheets(SH_CFG).Range("B9").Value))
+    If Len(base) = 0 Then
+        Err.Raise vbObjectError + 2120, "CMleasing", _
+            "Renseignez Configuration!B9 avec le dossier de destination des fichiers CSV."
+    End If
+
+    base = Replace(base, "/", Application.PathSeparator)
+    Do While Len(base) > 3 And Right$(base, 1) = Application.PathSeparator
+        base = Left$(base, Len(base) - 1)
+    Loop
+
+    If (Len(base) >= 3 And Mid$(base, 2, 2) = ":" & Application.PathSeparator) _
+       Or Left$(base, 2) = Application.PathSeparator & Application.PathSeparator _
+       Or Left$(base, 1) = Application.PathSeparator Then
+        root = base
+    Else
+        If Len(ThisWorkbook.Path) = 0 Then
+            Err.Raise vbObjectError + 2122, "CMleasing", _
+                "Enregistrez d'abord le classeur .xlsm pour utiliser un dossier relatif."
+        End If
+        root = ThisWorkbook.Path & Application.PathSeparator & base
+    End If
+
+    folder = root & Application.PathSeparator & Format$(stamp, "yyyy") & _
+             Application.PathSeparator & Format$(stamp, "mm")
+    CreerDossier folder
+    fileName = NomFichier(agent) & ".csv"
+    CheminCsv = folder & Application.PathSeparator & fileName
+End Function
+
+Private Sub AppendCSV(ByVal filePath As String, ByVal wt As Worksheet, ByVal r As Long)
+    Dim stm As Object, txt As String, header As String, firstLine As String
+    header = "PersoID;n" & ChrW(176) & " de dossier;Nombre de dossiers;date/heure de début;Tache;Typologie;commentaire;date/heure de fin;DMT (hh:mm:ss)" & vbCrLf
+    If Dir$(filePath) <> "" Then
+        Set stm = CreateObject("ADODB.Stream"): stm.Type = 2: stm.Charset = "utf-8": stm.Open
+        stm.LoadFromFile filePath: txt = stm.ReadText: stm.Close
+    Else
+        txt = header
+    End If
+    If Len(txt) = 0 Then txt = header
+    firstLine = txt
+    If InStr(1, txt, vbCrLf) > 0 Then firstLine = Left$(txt, InStr(1, txt, vbCrLf) - 1)
+    If InStr(1, firstLine, ";", vbBinaryCompare) = 0 And InStr(1, firstLine, ",", vbBinaryCompare) > 0 Then
+        txt = ConvertirCsvPointVirgule(txt)
+        If InStr(1, txt, vbCrLf) > 0 Then firstLine = Left$(txt, InStr(1, txt, vbCrLf) - 1) Else firstLine = txt
+    End If
+    If InStr(1, firstLine, "DMT", vbTextCompare) = 0 Or InStr(1, firstLine, "Nombre de dossiers", vbTextCompare) = 0 Then
+        If Dir$(filePath) <> "" Then ArchiverCsvAncien filePath, CDate(wt.Cells(r, 4).Value)
+        txt = header
+    End If
+    If Right$(txt, 1) <> vbLf Then txt = txt & vbCrLf
+    txt = txt & CsvField(wt.Cells(r, 2).Value) & ";" & CsvField(wt.Cells(r, 3).Value) & ";" & CsvField(wt.Cells(r, 11).Value) & ";" & _
+          CsvField(Format$(CDate(wt.Cells(r, 4).Value), "yyyy-mm-dd hh:nn:ss")) & ";" & CsvField(wt.Cells(r, 5).Value) & ";" & CsvField(wt.Cells(r, 6).Value) & ";" & _
+          CsvField(wt.Cells(r, 7).Value) & ";" & CsvField(Format$(CDate(wt.Cells(r, 9).Value), "yyyy-mm-dd hh:nn:ss")) & ";" & _
+          CsvField(FormaterDuree(CDbl(wt.Cells(r, 10).Value))) & vbCrLf
+    Set stm = CreateObject("ADODB.Stream"): stm.Type = 2: stm.Charset = "utf-8": stm.Open
+    stm.WriteText txt: stm.SaveToFile filePath, 2: stm.Close
+End Sub
+
+Private Sub ArchiverCsvAncien(ByVal filePath As String, ByVal stamp As Date)
+    Dim fso As Object, base As String, archive As String, n As Long
+    Set fso = CreateObject("Scripting.FileSystemObject")
+    base = Left$(filePath, Len(filePath) - 4) & "_avant_NombreDossiers.csv"
+    archive = base: n = 1
+    Do While fso.FileExists(archive)
+        archive = Left$(filePath, Len(filePath) - 4) & "_avant_NombreDossiers_" & Format$(stamp, "yyyymmdd_hhnnss") & "_" & CStr(n) & ".csv"
+        n = n + 1
+    Loop
+    fso.MoveFile filePath, archive
+End Sub
+
+Private Function CsvField(ByVal value As Variant) As String
+    CsvField = """" & Replace(CStr(value), """", """""") & """"
+End Function
+
+Private Function ConvertirCsvPointVirgule(ByVal source As String) As String
+    Dim i As Long, ch As String, insideQuotes As Boolean, result As String
+    i = 1
+    Do While i <= Len(source)
+        ch = Mid$(source, i, 1)
+        If ch = """" Then
+            result = result & ch
+            If insideQuotes And i < Len(source) And Mid$(source, i + 1, 1) = """" Then
+                result = result & """"
+                i = i + 1
+            Else
+                insideQuotes = Not insideQuotes
+            End If
+        ElseIf ch = "," And Not insideQuotes Then
+            result = result & ";"
+        Else
+            result = result & ch
+        End If
+        i = i + 1
+    Loop
+    ConvertirCsvPointVirgule = result
+End Function
+
+Private Sub CreerDossier(ByVal folderPath As String)
+    Dim fso As Object, parent As String
+    Set fso = CreateObject("Scripting.FileSystemObject")
+    If fso.FolderExists(folderPath) Then Exit Sub
+    parent = fso.GetParentFolderName(folderPath)
+    If Len(parent) > 0 And Not fso.FolderExists(parent) Then CreerDossier parent
+    If Not fso.FolderExists(folderPath) Then fso.CreateFolder folderPath
+End Sub
+
+Private Function NomFichier(ByVal value As String) As String
+    Dim chars As Variant, i As Long
+    chars = Array("\", "/", ":", "*", "?", """", "<", ">", "|")
+    NomFichier = Trim$(value)
+    For i = LBound(chars) To UBound(chars)
+        NomFichier = Replace(NomFichier, CStr(chars(i)), "_")
+    Next i
+    If NomFichier = "" Then NomFichier = "agent"
+End Function
