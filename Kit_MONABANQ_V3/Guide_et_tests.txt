@@ -1,0 +1,42 @@
+﻿MONABANQ   /   Version 3
+
+OUVERTURE DIRECTE
+Extrayez le kit. Ouvrez MONABANQ_Saisie_V3.xlsm dans Excel pour Windows sur un poste autorisé à exécuter les macros.
+Le logo est intégré aux cinq feuilles et au formulaire. La copie JPG est fournie à titre de ressource. Elle peut rester dans le dossier du kit.
+La feuille Saisie permet de rouvrir le formulaire par double-clic sur la bande verte ou via Alt + F8 puis OuvrirMonabanq.
+Vérifiez Configuration!B9 avant le premier export. Chaque agent utilise sa propre copie vierge.
+
+TABLEAU DE BORD
+Le filtre B2 correspond à l’agent Windows. Effacez-le pour tous les agents présents dans le classeur.
+E2 et H2 définissent la période inclusive. La ligne 4 présente les six indicateurs de synthèse.
+À gauche, le graphique affiche les volumes des 366 derniers jours de la période. À droite, les tableaux présentent le volume par activité, les DMT, les actions et les 35 typologies.
+Les détails commencent à la ligne 31. Les colonnes M à P présentent aussi les parts et les DMT par activité et par action à partir de la ligne 45.
+Les lignes ajoutées et enregistrées sont comptées une seule fois. La DMT est la moyenne des durées par traitement terminé. Les volumes additionnent le nombre de dossiers.
+Le graphique et les indicateurs se chargent à l’exécution des macros.
+
+RECONSTRUCTION FACULTATIVE
+Utilisez le sous-dossier Installation uniquement pour recréer le classeur à partir du modèle vierge.
+
+
+Le fichier MONABANQ_Saisie_V3.xlsm contient déjà le formulaire.
+Ce kit sert uniquement à reconstruire une copie vierge dans Excel Windows.
+
+1. Extrayez les fichiers du ZIP. Ouvrez Modele_MONABANQ.xlsx.
+2. Enregistrez-le sous un nouveau nom au format Classeur Excel prenant en charge les macros (.xlsm).
+3. Utilisez un poste autorisé par votre service informatique à modifier le projet VBA. L'installation nécessite l'accès au modèle d'objet du projet VBA. En cas de restriction, contactez votre administrateur.
+4. Alt + F11, puis sélectionnez le projet du nouveau classeur. Dans Fichier, choisissez Importer un fichier et sélectionnez InstallationMono.bas.
+5. Dans Excel, Alt + F8, sélectionnez InstallerMonabanq et cliquez sur Exécuter. Fermez puis rouvrez le classeur. L'utilisation quotidienne ne nécessite pas l'accès au projet VBA.
+6. Vérifiez Configuration!B9. Le chemin fourni dans Config finale dépend d'un poste précis. Un dossier relatif comme Exports est également accepté.
+7. Distribuez une copie vierge par agent après validation.
+
+Recette conseillée sur une copie de test
+
+Utilisez un dossier CSV de test dans B9 avant de lancer les essais.
+- Vérifiez 3 choix pour Acceptation, 18 pour Back-Office, 14 pour Front-Office et 5 actions.
+- Vérifiez le refus d'un numéro vide, d'une action manquante et d'un commentaire vide.
+- Ajoutez 00123, Acceptation, Mail, traité et un commentaire. Attendez quelques secondes puis terminez. Contrôlez la durée.
+- Répétez la même saisie. Elle doit être refusée. Changez le commentaire puis ajoutez et terminez la seconde ligne.
+- Modifiez puis supprimez la seconde ligne. Enregistrez la première. Vérifiez une seule ligne dans HistoriqueF et dans le CSV du mois. Le numéro doit conserver les zéros dans le texte du CSV.
+- Contrôlez le total et la DMT dans Dashboard. Fermez et rouvrez pour vérifier que le doublon reste bloqué.
+- Fermez en cours de traitement puis rouvrez. La ligne interrompue doit être supprimée avant export.
+- B17 vide impose 1 dossier. Pour tester les quantités, saisissez Mail en B17 puis rouvrez le formulaire. Vérifiez que le choix de 1 à 100 est limité à Mail.
